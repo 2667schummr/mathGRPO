@@ -1,0 +1,27 @@
+[project]
+name = "mathGRPO"
+version = "0.1.0"
+description = "Single-GPU LoRA LLM RL training"
+readme = "README.md"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+  "torch>=2.5,<2.7",
+  "transformers>=4.45.0,<4.57.0",
+  "peft>=0.13.0",
+  "datasets>=2.19.0",
+  "tqdm>=4.66.0",
+  "wandb>=0.16.0",
+  "numpy<2.0",
+]
+
+[project.scripts]
+mathGRPO = "mathGRPO.cli:main"
+
+[tool.uv]
+package = true
+
+[dependency-groups]
+dev = [
+    "ipython>=9.15.0",
+    "nvitop>=1.7.1",
+]
