@@ -43,8 +43,14 @@ def compute_per_token_logprobs(
     #
     # Respect enable_grad: when enable_grad=False this function should not build an
     # autograd graph.
-    raise NotImplementedError("student TODO: compute_per_token_logprobs")
+    targets = input_ids[:, 1:]
+    logits = model(input_ids=input_ids, attention_mask=attention_mask, use_cache=False).logits
+    logits = logits[:, :-1, :]
 
+    logprobs = F.cross_entropy(logits.flatten(0, 1), targets.flatten(), reduction="none")
+    logprobs = -logprobs.unflatten(0, (targets.shape[0], -1))
+
+    return logprobs
 
 def build_completion_mask(
     input_ids: torch.Tensor,
