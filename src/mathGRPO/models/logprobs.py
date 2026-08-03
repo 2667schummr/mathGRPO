@@ -72,8 +72,14 @@ def build_completion_mask(
     # prompt_input_len is the (padded) prompt length before completion tokens were
     # appended. You can use attention_mask to exclude padding; pad_token_id is passed
     # for convenience but a direct attention-mask-based solution is fine.
-    raise NotImplementedError("student TODO: build_completion_mask")
+    batch_size = input_ids.shape[0]
+    seq_len = input_ids.shape[1]
+    completion_mask = torch.zeros(
+        (batch_size, seq_len - 1), device=input_ids.device
+    )
+    completion_mask[:, (prompt_input_len - 1):] = attention_mask[:, prompt_input_len:]
 
+    return completion_mask
 
 def masked_sum(x: torch.Tensor, mask: torch.Tensor, eps: float = 1e-8) -> torch.Tensor:
     return (x * mask).sum(dim=1) / (mask.sum(dim=1) + eps)
