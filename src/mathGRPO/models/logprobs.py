@@ -122,4 +122,12 @@ def approx_kl_from_logprobs(
     #                             = KL(p_new || p_ref).
     #
     # The clamp to [-20, 20] is for numerical stability / variance control.
-    raise NotImplementedError("student TODO: approx_kl_from_logprobs")
+
+    delta = torch.clamp(
+        ref_logprobs - new_logprobs, 
+        min=-log_ratio_clip, max=log_ratio_clip
+    )
+    per_token_kl = torch.exp(delta) - delta - 1.0
+    approx_kl = torch.sum(mask*per_token_kl) / (mask.sum() + eps)
+
+    return approx_kl
