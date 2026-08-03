@@ -202,7 +202,17 @@ def compute_group_advantages(rewards: torch.Tensor, group_size: int, eps: float 
     #   of your choice for that group
     #
     # Return a flat tensor with the same shape/order as rewards.
-    raise NotImplementedError("student TODO: compute_group_advantages")
+    if group_size <= 1 or rewards.numel() % group_size != 0:
+        return rewards
+
+    rewards = rewards.reshape(-1, group_size)
+    group_stds = rewards.std(dim=1, keepdim=True, unbiased=False)
+    group_means = rewards.mean(dim=1, keepdim=True)
+
+    group_advantages = (rewards - group_means) / (group_stds + eps)
+    group_advantages = group_advantages.flatten()
+
+    return group_advantages
 
 
 def maybe_normalize_advantages(advantages: torch.Tensor, enabled: bool, eps: float = 1e-6) -> torch.Tensor:
