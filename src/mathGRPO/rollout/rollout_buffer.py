@@ -49,6 +49,37 @@ def iter_minibatches(
     # - Slice ALL tensor fields consistently with the same minibatch indices.
     # - Keep task_names / completion_texts aligned with the same indices when present.
     # - If device is not None, move the minibatch to that device before yielding.
-    import pdb
-    pdb.set_trace()
-    raise NotImplementedError("student TODO: iter_minibatches")
+    
+    batch_size = batch.input_ids.shape[0]
+    if shuffle:
+        indicies = torch.randperm(
+            batch_size, 
+            generator=generator,
+            device=generator.device
+        )
+    else:
+        indicies = torch.arange(batch_size)
+
+    num_mini_batches = (batch_size // minibatch_size) + (batch_size % minibatch_size != 0)
+    for j in range(num_mini_batches):
+        mini_batch_indicies = indicies[j*minibatch_size:(j + 1)*minibatch_size]
+        mini_batch = RolloutBatch(
+            input_ids=batch.input_ids[mini_batch_indicies],
+            attention_mask=batch.attention_mask[mini_batch_indicies],
+            completion_mask=batch.completion_mask[mini_batch_indicies],
+            old_logprobs=batch.old_logprobs[mini_batch_indicies],
+            ref_logprobs=batch.ref_logprobs[mini_batch_indicies],
+            rewards=batch.rewards[mini_batch_indicies],
+            advantages=batch.advantages[mini_batch_indicies],
+        )
+
+        if batch.task_names is not None:
+            mini_batch.task_names = [batch.task_names[k] for k in mini_batch_indicies]
+
+        if batch.completion_texts is not None:
+            mini_batch.completion_texts = [batch.completion_texts[k] for k in mini_batch_indicies]
+
+        if device is not None:
+            mini_batch = mini_batch.to(device)
+
+        yield mini_batch

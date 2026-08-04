@@ -221,8 +221,15 @@ def maybe_normalize_advantages(advantages: torch.Tensor, enabled: bool, eps: flo
     # Again use the population standard deviation (unbiased=False).
     # Otherwise return A unchanged.
     # Keep the output shape identical to the input shape.
-    raise NotImplementedError("student TODO: maybe_normalize_advantages")
+    
+    if enabled:
+        adv_mean = advantages.mean()
+        adv_std = advantages.std(unbiased=False)
+        adv_norm = (advantages - adv_mean) / (adv_std + eps)
 
+        return adv_norm
+    else:
+        return advantages
 
 def maybe_update_warmup_lr(optimizer: torch.optim.Optimizer, base_lr: float, step: int, warmup_steps: int) -> None:
     if warmup_steps <= 0:
