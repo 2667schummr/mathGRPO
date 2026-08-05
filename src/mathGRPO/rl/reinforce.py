@@ -87,7 +87,14 @@ class Reinforce(RLAlgorithm):
             # 4. kl = approx_kl_from_logprobs(new_logp, mb.ref_logprobs, mask)
             # 5. entropy = -masked_mean(new_logp, mask) for LOGGING ONLY
             #    (do not add an entropy term to the loss)
-            raise NotImplementedError("student TODO: Reinforce.update minibatch computations")
+            
+            new_logprobs = compute_per_token_logprobs(
+                model, mb.input_ids, mb.attention_mask, enable_grad=True
+            )
+            seq_logprobs = masked_mean_per_row(new_logprobs, mb.completion_mask)
+            pg_loss = -torch.mean(seq_logprobs*adv)
+            kl = approx_kl_from_logprobs(new_logprobs, mb.ref_logprobs, mb.completion_mask)
+            entropy = -masked_mean(new_logprobs, mb.completion_mask)
 
             loss = (pg_loss + cfg.kl_coef * kl) / max(1, grad_accum_steps)
             if not torch.isfinite(loss):
