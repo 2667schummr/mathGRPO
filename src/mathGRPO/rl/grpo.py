@@ -27,6 +27,7 @@ class GRPO(RLAlgorithm):
         optimizer: torch.optim.Optimizer,
         rollout: RolloutBatch,
         grad_accum_steps: int = 1,
+        log_ratio_clip: float = 20.0
     ) -> Dict[str, float]:
         cfg = self.cfg
         model.train()
@@ -96,7 +97,31 @@ class GRPO(RLAlgorithm):
                 #    (do not add an entropy term to the loss)
                 # 10. clipfrac = masked fraction of completion-token positions where
                 #     the PPO ratio was clipped outside [1-clip_eps, 1+clip_eps]
-                raise NotImplementedError("student TODO: GRPO.update minibatch computations")
+                
+                new_logprobs = compute_per_token_logprobs(
+                    model, mb.input_ids, mb.attention_mask, enable_grad=True
+                )
+                logprob_ratio = torch.clamp(
+                    new_logprobs - mb.old_logprobs, 
+                    min=-log_ratio_clip, max=log_ratio_clip
+                )
+                prob_ratio = torch.exp(logprob_ratio)
+                clipped_prob_ratio = torch.clamp(
+                    prob_ratio, 
+                    min = 1.0 - cfg.clip_eps,
+                    max = 1.0 + cfg.clip_eps
+                )
+
+                unclipped_t = prob_ratio*adv.unsqueeze(1)
+                clipped_t = clipped_prob_ratio*adv.unsqueeze(1)
+                per_token_obj_t = torch.min(unclipped_t, clipped_t)
+
+                seq_obj_i = masked_mean_per_row(per_token_obj_t, mb.completion_mask)
+                pg_loss = -torch.mean(seq_obj_i)
+                kl = approx_kl_from_logprobs(new_logprobs, mb.ref_logprobs, mb.completion_mask)
+
+                entropy = -masked_mean(new_logprobs, mb.completion_mask)
+                clipfrac = masked_mean(prob_ratio != clipped_prob_ratio, mb.completion_mask)
 
                 loss = (pg_loss + cfg.kl_coef * kl) / max(1, grad_accum_steps)
                 if not torch.isfinite(loss):
