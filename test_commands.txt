@@ -1,0 +1,1 @@
+python src/mathGRPO/train.py --task format_copy --algo grpo --steps 51 --batch_size 8 --group_size 6 --max_new_tokens 24 --ppo_epochs 2 --minibatch_size 8 --grad_accum_steps 6 --clip_eps 0.2 --wandb_project test --wandb_name format_copy_grpo --sample_log_n 6 --eval_interval 50 --save_interval 50 --warmup_steps 10
