@@ -12,3 +12,6 @@ wheels/
 # Logging
 runs/
 wandb/
+
+# Claude
+.claude/worktrees
