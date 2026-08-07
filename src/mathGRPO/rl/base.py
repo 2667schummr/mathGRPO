@@ -6,6 +6,7 @@ from typing import Any, Dict, Optional
 import torch
 
 from mathGRPO.rollout.rollout_buffer import RolloutBatch
+from mathGRPO.utils.distributed import DistState
 
 
 @dataclass
@@ -39,5 +40,7 @@ class RLAlgorithm:
         optimizer: torch.optim.Optimizer,
         rollout: RolloutBatch,
         grad_accum_steps: int = 1,
+        ddp_model: Optional[torch.nn.Module] = None,
+        dist_state: Optional[DistState] = None,
     ) -> Dict[str, float]:
         raise NotImplementedError

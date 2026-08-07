@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import math
-from typing import Dict
+from typing import Dict, Optional
 
 import torch
 
@@ -13,6 +13,7 @@ from mathGRPO.models.logprobs import (
 )
 from mathGRPO.rl.base import RLAlgorithm
 from mathGRPO.rollout.rollout_buffer import RolloutBatch, iter_minibatches
+from mathGRPO.utils.distributed import DistState, ddp_no_sync, no_dist_state, sync_grads, sync_skip_decision
 from mathGRPO.utils.torch_utils import clip_grad_norm_
 
 
@@ -27,11 +28,15 @@ class GRPO(RLAlgorithm):
         optimizer: torch.optim.Optimizer,
         rollout: RolloutBatch,
         grad_accum_steps: int = 1,
+        ddp_model: Optional[torch.nn.Module] = None,
+        dist_state: Optional[DistState] = None,
         log_ratio_clip: float = 20.0
     ) -> Dict[str, float]:
         cfg = self.cfg
         model.train()
         model.config.use_cache = False
+        forward_model = ddp_model if ddp_model is not None else model
+        dist_state = dist_state or no_dist_state()
 
         total_loss = 0.0
         total_kl = 0.0
@@ -99,7 +104,7 @@ class GRPO(RLAlgorithm):
                 #     the PPO ratio was clipped outside [1-clip_eps, 1+clip_eps]
                 
                 new_logprobs = compute_per_token_logprobs(
-                    model, mb.input_ids, mb.attention_mask, enable_grad=True
+                    forward_model, mb.input_ids, mb.attention_mask, enable_grad=True
                 )
                 logprob_ratio = torch.clamp(
                     new_logprobs - mb.old_logprobs, 
@@ -124,16 +129,25 @@ class GRPO(RLAlgorithm):
                 clipfrac = masked_mean(prob_ratio != clipped_prob_ratio, mb.completion_mask)
 
                 loss = (pg_loss + cfg.kl_coef * kl) / max(1, grad_accum_steps)
-                if not torch.isfinite(loss):
+                # Every rank must make the identical skip/continue decision here:
+                # diverging control flow (one rank calling .backward() while
+                # another skips it) would desync the DDP collective and hang.
+                should_skip = sync_skip_decision(not bool(torch.isfinite(loss)), dist_state)
+                if should_skip:
                     skipped_nonfinite += 1
                     optimizer.zero_grad(set_to_none=True)
                     accum = 0
                     continue
-                loss.backward()
+                # DDP's automatic per-backward all-reduce is always suppressed here;
+                # sync_grads(...) below does one explicit all-reduce right before
+                # each optimizer step instead (see ddp_no_sync docstring).
+                with ddp_no_sync(forward_model):
+                    loss.backward()
 
                 accum += 1
 
                 if (accum % max(1, grad_accum_steps)) == 0:
+                    sync_grads(trainable_params, dist_state)
                     gnorm = clip_grad_norm_(trainable_params, cfg.max_grad_norm)
                     if not math.isfinite(gnorm):
                         skipped_nonfinite += 1
@@ -152,6 +166,7 @@ class GRPO(RLAlgorithm):
                 n_mb += 1
 
         if accum > 0 and (accum % max(1, grad_accum_steps)) != 0:
+            sync_grads(trainable_params, dist_state)
             gnorm = clip_grad_norm_(trainable_params, cfg.max_grad_norm)
             if math.isfinite(gnorm):
                 optimizer.step()

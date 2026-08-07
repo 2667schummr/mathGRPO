@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any, Dict, List
 
 import torch
+from torch.nn.parallel import DistributedDataParallel
 from tqdm import trange, tqdm
 
 from mathGRPO.config import TrainConfig
@@ -20,12 +21,13 @@ from mathGRPO.rollout.hf_sampler import HFSampler, SamplingConfig
 from mathGRPO.rollout.rollout_buffer import RolloutBatch
 from mathGRPO.tasks.base import TaskExample
 from mathGRPO.tasks.format_copy import FormatCopyTask
+from mathGRPO.utils.distributed import all_reduce_mean_dict, barrier, cleanup, setup_distributed
 from mathGRPO.utils.seed import set_seed
 from mathGRPO.utils.wandb_utils import WandBLogger
 
 
 def parse_args() -> TrainConfig:
-    ap = argparse.ArgumentParser(description="Single-GPU LoRA LLM-RL training.")
+    ap = argparse.ArgumentParser(description="LoRA LLM-RL training (single-GPU, or multi-GPU DDP via torchrun).")
 
     # Core
     ap.add_argument("--model_name", type=str, default=TrainConfig.model_name)
@@ -460,13 +462,17 @@ def make_generate_fns(model: torch.nn.Module, tokenizer, device: torch.device):
     return generate, generate_batch
 
 
-def build_task(cfg: TrainConfig):
+def build_task(cfg: TrainConfig, rank: int = 0):
+    # rank offset (large prime multiplier to avoid colliding with the +11/+17
+    # task-specific offsets below) keeps each DDP rank sampling a distinct
+    # training stream instead of every rank generating identical rollouts.
+    seed = cfg.seed + rank * 10007
     if cfg.task == "format_copy":
-        return FormatCopyTask(seed=cfg.seed + 11)
+        return FormatCopyTask(seed=seed + 11)
     if cfg.task == "math_hard":
         from mathGRPO.tasks.math_hard import MathHardTask
 
-        return MathHardTask(seed=cfg.seed + 17, train_levels=(5,), eval_subset_size=512)
+        return MathHardTask(seed=seed + 17, train_levels=(5,), eval_subset_size=512)
     raise ValueError(f"Unknown task: {cfg.task}")
 
 
@@ -514,8 +520,9 @@ def main():
     (out_dir / "checkpoints").mkdir(exist_ok=True)
 
     set_seed(cfg.seed)
+    dist_state = setup_distributed()
 
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    device = dist_state.device
     dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
 
     loaded = load_lora_policy_model_and_tokenizer(
@@ -531,6 +538,19 @@ def main():
     )
     model, tokenizer = loaded.model, loaded.tokenizer
 
+    # DDP broadcasts rank 0's LoRA-adapter weights to every other rank at
+    # construction time, so all ranks start from an identical policy despite
+    # each having loaded/initialized the adapter independently above.
+    ddp_model = (
+        DistributedDataParallel(model, device_ids=[dist_state.local_rank])
+        if dist_state.world_size > 1 else model
+    )
+
+    # Re-seed per rank *after* model construction so every rank's rollout
+    # sampling (task batches + generation) diverges -- otherwise every rank
+    # would generate identical rollouts and extra GPUs would buy nothing.
+    set_seed(cfg.seed + dist_state.rank)
+
     trainable_params = [p for p in model.parameters() if p.requires_grad]
     if not trainable_params:
         raise RuntimeError("No trainable parameters found. LoRA setup failed.")
@@ -542,7 +562,7 @@ def main():
         weight_decay=cfg.weight_decay,
     )
 
-    task = build_task(cfg)
+    task = build_task(cfg, rank=dist_state.rank)
     sampler = HFSampler(tokenizer=tokenizer, device=device)
     sampling_cfg = SamplingConfig(
         min_new_tokens=cfg.min_new_tokens,
@@ -555,6 +575,8 @@ def main():
     )
     algo = build_algo(cfg)
 
+    # Only rank 0 talks to W&B / writes local metrics -- every rank would
+    # otherwise start its own duplicate run and race on the same output dir.
     logger = WandBLogger(
         project=cfg.wandb_project,
         run_name=cfg.wandb_name,
@@ -563,9 +585,11 @@ def main():
             "model_count_trainable_parameters_lora_only": loaded.trainable_params,
             "model_count_total_parameters_including_frozen_base_model": loaded.total_params,
             "lora_target_module_suffixes_that_matched_model_linear_layers": loaded.lora_target_modules,
+            "distributed_world_size": dist_state.world_size,
+            "distributed_effective_batch_size": cfg.batch_size * dist_state.world_size,
         },
-        enabled=cfg.wandb_enabled,
-        local_dir=out_dir,
+        enabled=cfg.wandb_enabled and dist_state.is_main,
+        local_dir=out_dir if dist_state.is_main else None,
     )
 
     eval_gen_fn, eval_gen_batch_fn = make_generate_fns(model, tokenizer, device)
@@ -662,12 +686,17 @@ def main():
         metrics["eval/examples_per_second_in_last_evaluation_call"] = float(eval_examples_done / eval_elapsed)
         return metrics
 
-    baseline_eval_metrics = run_eval_for_task(eval_step=0, phase="baseline_before_first_rl_update")
-    logger.log(baseline_eval_metrics, step=0)
-    if hasattr(task, "dataset_stats"):
-        logger.log(getattr(task, "dataset_stats"), step=0)
+    # Eval/checkpointing only run on rank 0 (all ranks hold an identical
+    # policy thanks to DDP's gradient sync, so re-running eval on every rank
+    # would just be redundant work); other ranks wait at the barrier.
+    if dist_state.is_main:
+        baseline_eval_metrics = run_eval_for_task(eval_step=0, phase="baseline_before_first_rl_update")
+        logger.log(baseline_eval_metrics, step=0)
+        if hasattr(task, "dataset_stats"):
+            logger.log(getattr(task, "dataset_stats"), step=0)
+    barrier(dist_state)
 
-    pbar = trange(cfg.steps, desc=f"train[{cfg.algo}|{cfg.task}]")
+    pbar = trange(cfg.steps, desc=f"train[{cfg.algo}|{cfg.task}]", disable=not dist_state.is_main)
     for step in pbar:
         if torch.cuda.is_available():
             torch.cuda.reset_peak_memory_stats()
@@ -727,6 +756,8 @@ def main():
             optimizer=optimizer,
             rollout=rollout_batch,
             grad_accum_steps=cfg.grad_accum_steps,
+            ddp_model=ddp_model,
+            dist_state=dist_state,
         )
 
         bad_params = count_nonfinite_params(trainable_params)
@@ -780,10 +811,14 @@ def main():
             for k, s in info_accum.items():
                 stats[k] = s / max(1, len(rewards))
 
+        # Average metrics across ranks so logged numbers reflect the full
+        # effective (world_size * batch_size) step, not just this rank's shard.
+        stats = all_reduce_mean_dict(stats, dist_state)
         logger.log(stats, step=step)
         sample_rows: List[Dict[str, Any]] = []
-        if (cfg.sample_markdown_log_interval > 0 and ((step + 1) % cfg.sample_markdown_log_interval == 0)) or (
-            cfg.sample_log_interval > 0 and ((step + 1) % cfg.sample_log_interval == 0)
+        if dist_state.is_main and (
+            (cfg.sample_markdown_log_interval > 0 and ((step + 1) % cfg.sample_markdown_log_interval == 0))
+            or (cfg.sample_log_interval > 0 and ((step + 1) % cfg.sample_log_interval == 0))
         ):
             sample_rows = build_rollout_example_rows(
                 step=step,
@@ -817,20 +852,27 @@ def main():
         )
 
         if cfg.eval_interval > 0 and (step + 1) % cfg.eval_interval == 0:
-            eval_metrics = run_eval_for_task(eval_step=step, phase="periodic_during_training")
-            logger.log(eval_metrics, step=step)
+            if dist_state.is_main:
+                eval_metrics = run_eval_for_task(eval_step=step, phase="periodic_during_training")
+                logger.log(eval_metrics, step=step)
+            barrier(dist_state)
 
         if cfg.save_interval > 0 and (step + 1) % cfg.save_interval == 0:
-            save_checkpoint(out_dir, step + 1, model, tokenizer, optimizer, cfg)
+            if dist_state.is_main:
+                save_checkpoint(out_dir, step + 1, model, tokenizer, optimizer, cfg)
+            barrier(dist_state)
 
         if torch.cuda.is_available() and cfg.cuda_empty_cache_interval > 0 and (step + 1) % cfg.cuda_empty_cache_interval == 0:
             gc.collect()
             torch.cuda.empty_cache()
 
-    save_checkpoint(out_dir, cfg.steps, model, tokenizer, optimizer, cfg)
-    final_eval_metrics = run_eval_for_task(eval_step=cfg.steps, phase="final_after_last_rl_update")
-    logger.log(final_eval_metrics, step=cfg.steps)
-    logger.finish()
+    if dist_state.is_main:
+        save_checkpoint(out_dir, cfg.steps, model, tokenizer, optimizer, cfg)
+        final_eval_metrics = run_eval_for_task(eval_step=cfg.steps, phase="final_after_last_rl_update")
+        logger.log(final_eval_metrics, step=cfg.steps)
+        logger.finish()
+    barrier(dist_state)
+    cleanup(dist_state)
 
 
 if __name__ == "__main__":
