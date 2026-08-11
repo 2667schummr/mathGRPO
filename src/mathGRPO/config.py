@@ -66,5 +66,5 @@ class TrainConfig:
 
     # Eval limits
     format_copy_eval_n: int = 64
-    math_hard_eval_n: int = 512
+    math_hard_eval_n: int = 128 # 512
     eval_batch_size: int = 32

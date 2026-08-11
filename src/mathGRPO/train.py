@@ -598,7 +598,7 @@ def main():
         if cfg.task == "math_hard":
             eval_split = "test_subset"
             pool = task._get_eval_pool(eval_split)
-            planned_n = min(cfg.math_hard_eval_n, len(pool))
+            planned_n_global = min(cfg.math_hard_eval_n, len(pool))
             eval_kwargs = {
                 "max_new_tokens": cfg.max_new_tokens,
                 "limit": cfg.math_hard_eval_n,
@@ -606,7 +606,7 @@ def main():
                 "eval_batch_size": cfg.eval_batch_size,
             }
         else:
-            planned_n = int(cfg.format_copy_eval_n)
+            planned_n_global = int(cfg.format_copy_eval_n)
             eval_kwargs = {
                 "max_new_tokens": min(cfg.max_new_tokens, 24),
                 "seed": cfg.seed + 123,
@@ -614,37 +614,45 @@ def main():
                 "eval_batch_size": cfg.eval_batch_size,
             }
 
-        planned_n = max(0, int(planned_n))
-        progress_every = max(1, min(25, planned_n // 10 if planned_n >= 10 else 1))
+        planned_n_global = max(0, int(planned_n_global))
+        # Each rank evaluates only its own round-robin shard of the eval set
+        # (see Task.evaluate's dist_state-aware sharding); progress/ETA math
+        # below tracks this rank's local shard, not the global total.
+        planned_n_local = len(range(dist_state.rank, planned_n_global, dist_state.world_size))
+        progress_every = max(1, min(25, planned_n_local // 10 if planned_n_local >= 10 else 1))
 
-        tqdm.write(
-            f"[eval][{cfg.task}] phase={phase} step_zero_based={eval_step} "
-            f"starting evaluation over ~{planned_n} examples (progress updates every {progress_every} examples)."
-        )
+        if dist_state.is_main:
+            tqdm.write(
+                f"[eval][{cfg.task}] phase={phase} step_zero_based={eval_step} "
+                f"starting evaluation over ~{planned_n_global} examples across {dist_state.world_size} rank(s) "
+                f"(this rank's shard={planned_n_local}, progress updates every {progress_every} local examples)."
+            )
         eval_start = time.perf_counter()
         progress = {"done": 0, "last_log": eval_start}
 
         def maybe_log_progress(prev_done: int) -> None:
+            if not dist_state.is_main:
+                return
             done = int(progress["done"])
             now = time.perf_counter()
             crossed_interval = (done // progress_every) > (prev_done // progress_every)
             should_log = (
                 prev_done == 0
-                or done == planned_n
+                or done == planned_n_local
                 or crossed_interval
-                or (now - float(progress["last_log"]) >= 15.0 and done < planned_n)
+                or (now - float(progress["last_log"]) >= 15.0 and done < planned_n_local)
             )
             if not should_log:
                 return
             elapsed = max(1e-6, now - eval_start)
             rate = done / elapsed
-            remaining = max(0, planned_n - done)
+            remaining = max(0, planned_n_local - done)
             eta = remaining / max(1e-6, rate)
-            pct = 100.0 * (done / max(1, planned_n))
+            pct = 100.0 * (done / max(1, planned_n_local))
             tqdm.write(
                 f"[eval][{cfg.task}] phase={phase} step_zero_based={eval_step} "
-                f"progress={done}/{planned_n} ({pct:.1f}%) elapsed={_format_seconds_compact(elapsed)} "
-                f"eta~{_format_seconds_compact(eta)}"
+                f"progress(rank0 local)={done}/{planned_n_local} ({pct:.1f}%) "
+                f"elapsed={_format_seconds_compact(elapsed)} eta~{_format_seconds_compact(eta)}"
             )
             progress["last_log"] = now
 
@@ -672,25 +680,32 @@ def main():
         metrics = task.evaluate(
             generate_with_progress,
             generate_batch_fn=generate_batch_with_progress,
+            dist_state=dist_state,
             **eval_kwargs,
         )
         eval_elapsed = max(1e-6, time.perf_counter() - eval_start)
-        eval_examples_done = int(progress["done"])
-        tqdm.write(
-            f"[eval][{cfg.task}] phase={phase} step_zero_based={eval_step} "
-            f"finished {eval_examples_done} examples in {_format_seconds_compact(eval_elapsed)} "
-            f"({eval_examples_done / eval_elapsed:.2f} examples/sec)."
-        )
+        # `task.evaluate`'s internal all-reduce is a blocking collective, so by
+        # the time it returns every rank has finished; this is therefore an
+        # aggregate (all-ranks) example count / throughput number.
+        eval_examples_done = planned_n_global
+        if dist_state.is_main:
+            tqdm.write(
+                f"[eval][{cfg.task}] phase={phase} step_zero_based={eval_step} "
+                f"finished {eval_examples_done} examples (aggregate across {dist_state.world_size} rank(s)) "
+                f"in {_format_seconds_compact(eval_elapsed)} ({eval_examples_done / eval_elapsed:.2f} examples/sec)."
+            )
         metrics["eval/runtime_seconds_for_last_evaluation_call"] = float(eval_elapsed)
         metrics["eval/number_of_examples_processed_in_last_evaluation_call"] = float(eval_examples_done)
         metrics["eval/examples_per_second_in_last_evaluation_call"] = float(eval_examples_done / eval_elapsed)
         return metrics
 
-    # Eval/checkpointing only run on rank 0 (all ranks hold an identical
-    # policy thanks to DDP's gradient sync, so re-running eval on every rank
-    # would just be redundant work); other ranks wait at the barrier.
+    # Eval is sharded across all ranks (each evaluates a disjoint slice, then
+    # results are all-reduced inside task.evaluate) so it scales with GPU
+    # count like rollout does; only rank 0 logs/writes the resulting metrics.
+    # Checkpointing stays rank-0-only (all ranks hold an identical policy
+    # thanks to DDP's gradient sync, so redundant checkpoint writes would race).
+    baseline_eval_metrics = run_eval_for_task(eval_step=0, phase="baseline_before_first_rl_update")
     if dist_state.is_main:
-        baseline_eval_metrics = run_eval_for_task(eval_step=0, phase="baseline_before_first_rl_update")
         logger.log(baseline_eval_metrics, step=0)
         if hasattr(task, "dataset_stats"):
             logger.log(getattr(task, "dataset_stats"), step=0)
@@ -852,8 +867,8 @@ def main():
         )
 
         if cfg.eval_interval > 0 and (step + 1) % cfg.eval_interval == 0:
+            eval_metrics = run_eval_for_task(eval_step=step, phase="periodic_during_training")
             if dist_state.is_main:
-                eval_metrics = run_eval_for_task(eval_step=step, phase="periodic_during_training")
                 logger.log(eval_metrics, step=step)
             barrier(dist_state)
 
@@ -868,7 +883,8 @@ def main():
 
     if dist_state.is_main:
         save_checkpoint(out_dir, cfg.steps, model, tokenizer, optimizer, cfg)
-        final_eval_metrics = run_eval_for_task(eval_step=cfg.steps, phase="final_after_last_rl_update")
+    final_eval_metrics = run_eval_for_task(eval_step=cfg.steps, phase="final_after_last_rl_update")
+    if dist_state.is_main:
         logger.log(final_eval_metrics, step=cfg.steps)
         logger.finish()
     barrier(dist_state)

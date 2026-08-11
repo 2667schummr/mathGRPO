@@ -14,6 +14,7 @@ from mathGRPO.utils.answer_parsing import (
     extract_number_from_boxed_answer,
     parse_number,
 )
+from mathGRPO.utils.distributed import DistState, all_reduce_sum_dict, no_dist_state
 
 LEVEL_RE = re.compile(r"(\d+)")
 MATH_DATASET_ID_DEFAULT = "the-jb/hendrycks-math"
@@ -326,9 +327,11 @@ class MathHardTask(Task):
         split: str = "test_subset",
         generate_batch_fn=None,
         eval_batch_size: int = 1,
+        dist_state: Optional[DistState] = None,
     ) -> Dict[str, float]:
         if eval_batch_size <= 0:
             raise ValueError(f"eval_batch_size must be >= 1, got {eval_batch_size}")
+        dist_state = dist_state or no_dist_state()
         pool = self._get_eval_pool(split)
         if not pool:
             raise RuntimeError(f"math_hard {split} split is empty after filtering.")
@@ -360,14 +363,15 @@ class MathHardTask(Task):
                         exact_relaxed_no_boxed += 1
 
         eval_rows = pool[:n]
+        shard = eval_rows[dist_state.rank :: dist_state.world_size]
         if generate_batch_fn is None:
-            for row in eval_rows:
+            for row in shard:
                 completion = generate_fn(self._build_messages(row["problem"]), max_new_tokens=max_new_tokens)
                 _accumulate_metrics(row, completion)
         else:
             batch_size = int(max(1, eval_batch_size))
-            for start in range(0, n, batch_size):
-                batch_rows = eval_rows[start : start + batch_size]
+            for start in range(0, len(shard), batch_size):
+                batch_rows = shard[start : start + batch_size]
                 messages_batch = [self._build_messages(row["problem"]) for row in batch_rows]
                 completions = generate_batch_fn(messages_batch, max_new_tokens=max_new_tokens)
                 if completions is None or len(completions) != len(batch_rows):
@@ -378,6 +382,24 @@ class MathHardTask(Task):
                     )
                 for row, completion in zip(batch_rows, completions):
                     _accumulate_metrics(row, completion)
+
+        counts = all_reduce_sum_dict(
+            {
+                "exact": float(exact),
+                "exact_relaxed": float(exact_relaxed),
+                "exact_relaxed_no_boxed": float(exact_relaxed_no_boxed),
+                "has_boxed": float(has_boxed),
+                "fallback_used": float(fallback_used),
+            },
+            dist_state,
+        )
+        exact, exact_relaxed, exact_relaxed_no_boxed, has_boxed, fallback_used = (
+            counts["exact"],
+            counts["exact_relaxed"],
+            counts["exact_relaxed_no_boxed"],
+            counts["has_boxed"],
+            counts["fallback_used"],
+        )
 
         exact_boxed_rate = exact / max(1, n)
         exact_relaxed_rate = exact_relaxed / max(1, n)

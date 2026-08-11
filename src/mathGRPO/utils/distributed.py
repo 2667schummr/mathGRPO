@@ -91,6 +91,21 @@ def all_reduce_mean_dict(stats: Dict[str, Any], state: DistState) -> Dict[str, A
     return out
 
 
+def all_reduce_sum_dict(counts: Dict[str, Any], state: DistState) -> Dict[str, Any]:
+    """Sums numeric values in `counts` across ranks (no averaging). No-op for single process."""
+    if not state.initialized or state.world_size <= 1:
+        return counts
+    numeric_keys = [k for k, v in counts.items() if isinstance(v, (int, float)) and not isinstance(v, bool)]
+    if not numeric_keys:
+        return counts
+    values = torch.tensor([float(counts[k]) for k in numeric_keys], dtype=torch.float64, device=state.device)
+    dist.all_reduce(values, op=dist.ReduceOp.SUM)
+    out = dict(counts)
+    for k, v in zip(numeric_keys, values.tolist()):
+        out[k] = v
+    return out
+
+
 def sync_skip_decision(local_nonfinite: bool, state: DistState) -> bool:
     """Returns True (skip) if ANY rank saw a nonfinite loss/grad this minibatch.
 

@@ -9,6 +9,7 @@ from mathGRPO.utils.answer_parsing import (
     extract_xml_answer_content,
     is_strict_xml_answer,
 )
+from mathGRPO.utils.distributed import DistState, all_reduce_sum_dict, no_dist_state
 
 
 class FormatCopyTask(Task):
@@ -93,9 +94,11 @@ class FormatCopyTask(Task):
         n_eval: int = 512,
         generate_batch_fn=None,
         eval_batch_size: int = 1,
+        dist_state: Optional[DistState] = None,
     ) -> Dict[str, float]:
         if eval_batch_size <= 0:
             raise ValueError(f"eval_batch_size must be >= 1, got {eval_batch_size}")
+        dist_state = dist_state or no_dist_state()
         state = self.rng.getstate()
         self.rng.seed(seed)
         try:
@@ -103,6 +106,7 @@ class FormatCopyTask(Task):
             has_xml = 0
             strict_xml = 0
             targets = [self._sample_target() for _ in range(n_eval)]
+            shard = targets[dist_state.rank :: dist_state.world_size]
 
             def _accumulate_metrics(target: int, completion: str) -> None:
                 nonlocal exact, has_xml, strict_xml
@@ -115,13 +119,13 @@ class FormatCopyTask(Task):
                     exact += 1
 
             if generate_batch_fn is None:
-                for target in targets:
+                for target in shard:
                     completion = generate_fn(self._build_messages(target), max_new_tokens=max_new_tokens)
                     _accumulate_metrics(target, completion)
             else:
                 batch_size = int(max(1, eval_batch_size))
-                for start in range(0, n_eval, batch_size):
-                    batch_targets = targets[start : start + batch_size]
+                for start in range(0, len(shard), batch_size):
+                    batch_targets = shard[start : start + batch_size]
                     messages_batch = [self._build_messages(target) for target in batch_targets]
                     completions: Optional[List[str]] = generate_batch_fn(
                         messages_batch,
@@ -135,6 +139,12 @@ class FormatCopyTask(Task):
                         )
                     for target, completion in zip(batch_targets, completions):
                         _accumulate_metrics(target, completion)
+
+            counts = all_reduce_sum_dict(
+                {"exact": float(exact), "has_xml": float(has_xml), "strict_xml": float(strict_xml)},
+                dist_state,
+            )
+            exact, has_xml, strict_xml = counts["exact"], counts["has_xml"], counts["strict_xml"]
 
             return {
                 "eval/format_copy_fraction_predicted_number_matches_target_integer_exactly": exact / max(1, n_eval),

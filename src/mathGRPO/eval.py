@@ -9,6 +9,7 @@ from tqdm import tqdm
 
 from mathGRPO.models.load import load_inference_model_and_tokenizer, resolve_adapter_path, tokenize_chat_prompts
 from mathGRPO.tasks.format_copy import FormatCopyTask
+from mathGRPO.utils.distributed import barrier, cleanup, setup_distributed
 
 
 @torch.no_grad()
@@ -102,7 +103,8 @@ def main():
     if args.eval_batch_size <= 0:
         raise ValueError(f"eval_batch_size must be >= 1, got {args.eval_batch_size}")
 
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    dist_state = setup_distributed()
+    device = dist_state.device
     dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
 
     loaded = load_inference_model_and_tokenizer(
@@ -131,7 +133,13 @@ def main():
         planned_n = int(len(pool) if eval_limit is None else min(int(eval_limit), len(pool)))
         if planned_n <= 0:
             raise RuntimeError(f"math_hard eval planned zero examples for split={eval_split} limit={eval_limit}.")
-        pbar = tqdm(total=planned_n, desc=f"eval[math_hard|{eval_split}]", dynamic_ncols=True)
+        planned_n_local = len(range(dist_state.rank, planned_n, dist_state.world_size))
+        pbar = tqdm(
+            total=planned_n_local,
+            desc=f"eval[math_hard|{eval_split}]",
+            dynamic_ncols=True,
+            disable=not dist_state.is_main,
+        )
         eval_start = time.perf_counter()
 
         def generate_with_progress(messages: List[Dict[str, str]], max_new_tokens: int = 256) -> str:
@@ -151,10 +159,11 @@ def main():
             pbar.update(len(texts))
             return texts
 
-        print(
-            f"[eval][math_hard] split={eval_split} planned_examples={planned_n} "
-            f"max_new_tokens={args.max_new_tokens}"
-        )
+        if dist_state.is_main:
+            print(
+                f"[eval][math_hard] split={eval_split} planned_examples={planned_n} "
+                f"world_size={dist_state.world_size} max_new_tokens={args.max_new_tokens}"
+            )
         metrics = task.evaluate(
             generate_with_progress,
             max_new_tokens=args.max_new_tokens,
@@ -162,14 +171,16 @@ def main():
             split=eval_split,
             generate_batch_fn=generate_batch_with_progress,
             eval_batch_size=args.eval_batch_size,
+            dist_state=dist_state,
         )
         pbar.close()
         elapsed = max(1e-6, time.perf_counter() - eval_start)
-        print(
-            f"[eval][math_hard] finished examples={planned_n} "
-            f"elapsed={_format_seconds_compact(elapsed)} "
-            f"rate={planned_n / elapsed:.2f} examples/sec"
-        )
+        if dist_state.is_main:
+            print(
+                f"[eval][math_hard] finished examples={planned_n} (aggregate across {dist_state.world_size} rank(s)) "
+                f"elapsed={_format_seconds_compact(elapsed)} "
+                f"rate={planned_n / elapsed:.2f} examples/sec"
+            )
     else:
         task = FormatCopyTask(seed=0)
         metrics = task.evaluate(
@@ -179,11 +190,16 @@ def main():
             n_eval=args.format_copy_eval_n,
             generate_batch_fn=generate_batch_fn,
             eval_batch_size=args.eval_batch_size,
+            dist_state=dist_state,
         )
 
-    print("=== Evaluation ===")
-    for k, v in metrics.items():
-        print(f"{k}: {v}")
+    if dist_state.is_main:
+        print("=== Evaluation ===")
+        for k, v in metrics.items():
+            print(f"{k}: {v}")
+
+    barrier(dist_state)
+    cleanup(dist_state)
 
 
 if __name__ == "__main__":
